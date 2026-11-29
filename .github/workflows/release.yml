@@ -32,6 +32,10 @@ on:
         required: true
         default: Freelaw-S-A/plugin-marketplace
         type: string
+      grok_marketplace_commit:
+        description: Reviewed full commit SHA from xai-org/plugin-marketplace (required for Grok PRs)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -57,7 +61,7 @@ jobs:
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.2
+          bun-version: 1.4.4
       - name: Fetch trusted branch and tags
         run: git fetch --force origin main --tags
       - name: Require the tagged commit to belong to trusted main
@@ -166,15 +170,16 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-    environment: directory-submission
     env:
       RELEASE_TAG: ${{ inputs.release_tag }}
+      SUBMISSION_TARGET: ${{ inputs.submission_target }}
     steps:
       - name: Check out the released source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           ref: ${{ inputs.release_tag }}
+          persist-credentials: false
       - name: Record provider state
         env:
           GH_TOKEN: ${{ github.token }}
@@ -182,55 +187,137 @@ jobs:
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "submission-handoff-${RELEASE_TAG#v}.*" --dir dist
           {
             echo "## Provider handoff"
-            echo "Target: ${{ inputs.submission_target }}"
+            echo "Target: $SUBMISSION_TARGET"
             echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG"
             echo "OpenAI and Anthropic require their official portals. Meta/Muse Spark remains unverified."
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Require explicit Grok authorization
+      - name: Prepare the pinned Grok marketplace change without credentials
         if: inputs.execute_grok_pr && (inputs.submission_target == 'grok-xai' || inputs.submission_target == 'all')
         env:
-          GROK_MARKETPLACE_TOKEN: ${{ secrets.GROK_MARKETPLACE_TOKEN }}
-        run: test -n "$GROK_MARKETPLACE_TOKEN"
-      - name: Open or update the official Grok marketplace PR
+          GROK_MARKETPLACE_COMMIT: ${{ inputs.grok_marketplace_commit }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$GROK_MARKETPLACE_COMMIT" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "grok_marketplace_commit must be a reviewed full lowercase commit SHA" >&2
+            exit 1
+          fi
+          marketplace_dir="$RUNNER_TEMP/grok-marketplace-source"
+          artifact_dir="$RUNNER_TEMP/grok-marketplace-artifact"
+          validation_home="$RUNNER_TEMP/grok-marketplace-validation-home"
+          mkdir -p "$marketplace_dir" "$artifact_dir" "$validation_home"
+          git -C "$marketplace_dir" init
+          git -C "$marketplace_dir" remote add upstream https://github.com/xai-org/plugin-marketplace.git
+          git -C "$marketplace_dir" fetch --no-tags --depth=1 upstream "$GROK_MARKETPLACE_COMMIT"
+          test "$(git -C "$marketplace_dir" rev-parse FETCH_HEAD)" = "$GROK_MARKETPLACE_COMMIT"
+          git -C "$marketplace_dir" checkout --detach "$GROK_MARKETPLACE_COMMIT"
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const [input, output] = process.argv.slice(1);
+            const handoff = JSON.parse(fs.readFileSync(input));
+            fs.writeFileSync(output, JSON.stringify(handoff.grokCatalogEntry, null, 2) + "\n");
+          ' "dist/submission-handoff-${RELEASE_TAG#v}.json" "$RUNNER_TEMP/grok-entry.json"
+          python3 scripts/update-grok-catalog.py \
+            --catalog "$marketplace_dir/.grok-plugin/marketplace.json" \
+            --entry "$RUNNER_TEMP/grok-entry.json"
+
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          sudo --non-interactive unshare --net --pid --fork --mount-proc --kill-child \
+            setpriv --reuid "$runner_uid" --regid "$runner_gid" --clear-groups \
+            env -i HOME="$validation_home" PATH=/usr/bin:/bin \
+            sh -euc 'cd "$1"; python3 scripts/generate-plugin-index.py; python3 scripts/validate-catalog.py' \
+            sh "$marketplace_dir"
+
+          for path in .grok-plugin/marketplace.json .grok-plugin/plugin-index.json; do
+            test -f "$marketplace_dir/$path"
+            test ! -L "$marketplace_dir/$path"
+          done
+          install -m 0644 "$marketplace_dir/.grok-plugin/marketplace.json" "$artifact_dir/marketplace.json"
+          install -m 0644 "$marketplace_dir/.grok-plugin/plugin-index.json" "$artifact_dir/plugin-index.json"
+          install -m 0644 "dist/submission-handoff-${RELEASE_TAG#v}.md" "$artifact_dir/submission.md"
+          (cd "$artifact_dir" && sha256sum marketplace.json plugin-index.json submission.md > SHA256SUMS)
+      - name: Upload the credential-free Grok marketplace change
         if: inputs.execute_grok_pr && (inputs.submission_target == 'grok-xai' || inputs.submission_target == 'all')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: grok-marketplace-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/grok-marketplace-artifact
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-grok-marketplace:
+    if: inputs.execute_grok_pr && (inputs.submission_target == 'grok-xai' || inputs.submission_target == 'all')
+    needs: provider-handoff
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    environment: directory-submission
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Download the prepared Grok marketplace change
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: grok-marketplace-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/grok-marketplace-artifact
+      - name: Open or update the official Grok marketplace PR
         env:
           GH_TOKEN: ${{ secrets.GROK_MARKETPLACE_TOKEN }}
           GROK_FORK: ${{ inputs.grok_fork }}
+          GROK_MARKETPLACE_COMMIT: ${{ inputs.grok_marketplace_commit }}
+          ARTIFACT_DIR: ${{ runner.temp }}/grok-marketplace-artifact
         run: |
+          set -euo pipefail
           if ! [[ "$GROK_FORK" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
             echo "grok_fork must be an owner/repository name" >&2
             exit 1
           fi
+          if ! [[ "$GROK_MARKETPLACE_COMMIT" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "grok_marketplace_commit must be a reviewed full lowercase commit SHA" >&2
+            exit 1
+          fi
+          test -n "$GH_TOKEN"
+          for path in marketplace.json plugin-index.json submission.md SHA256SUMS; do
+            test -f "$ARTIFACT_DIR/$path"
+            test ! -L "$ARTIFACT_DIR/$path"
+          done
+          test "$(find "$ARTIFACT_DIR" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 4
+          (cd "$ARTIFACT_DIR" && sha256sum -c SHA256SUMS)
+          node --input-type=module -e "import fs from 'node:fs'; for (const name of ['marketplace.json', 'plugin-index.json']) JSON.parse(fs.readFileSync(process.env.ARTIFACT_DIR + '/' + name))"
+
           fork_owner="${GROK_FORK%%/*}"
+          marketplace_dir="$RUNNER_TEMP/grok-marketplace-publish"
+          mkdir -p "$marketplace_dir"
           gh auth setup-git
-          git clone --filter=blob:none "https://github.com/$GROK_FORK.git" /tmp/grok-marketplace
-          git -C /tmp/grok-marketplace remote add upstream https://github.com/xai-org/plugin-marketplace.git
-          git -C /tmp/grok-marketplace fetch upstream main
           branch="freelaw-studio-${RELEASE_TAG#v}"
-          git -C /tmp/grok-marketplace config user.name freelaw-release-bot
-          git -C /tmp/grok-marketplace config user.email engineering@freelaw.ai
-          if git -C /tmp/grok-marketplace show-ref --verify --quiet "refs/remotes/origin/$branch"; then
-            git -C /tmp/grok-marketplace checkout -b "$branch" "origin/$branch"
-            git -C /tmp/grok-marketplace merge --no-edit upstream/main
-          else
-            git -C /tmp/grok-marketplace checkout -b "$branch" upstream/main
+          git -C "$marketplace_dir" init
+          git -C "$marketplace_dir" remote add origin "https://github.com/$GROK_FORK.git"
+          git -C "$marketplace_dir" remote add upstream https://github.com/xai-org/plugin-marketplace.git
+          git -C "$marketplace_dir" fetch --no-tags --depth=1 upstream "$GROK_MARKETPLACE_COMMIT"
+          test "$(git -C "$marketplace_dir" rev-parse FETCH_HEAD)" = "$GROK_MARKETPLACE_COMMIT"
+          git -C "$marketplace_dir" checkout -b "$branch" "$GROK_MARKETPLACE_COMMIT"
+          install -m 0644 "$ARTIFACT_DIR/marketplace.json" "$marketplace_dir/.grok-plugin/marketplace.json"
+          install -m 0644 "$ARTIFACT_DIR/plugin-index.json" "$marketplace_dir/.grok-plugin/plugin-index.json"
+          git -C "$marketplace_dir" config user.name freelaw-release-bot
+          git -C "$marketplace_dir" config user.email engineering@freelaw.ai
+          git -C "$marketplace_dir" add -- .grok-plugin/marketplace.json .grok-plugin/plugin-index.json
+          if ! git -C "$marketplace_dir" diff --cached --quiet; then
+            git -C "$marketplace_dir" commit -m "feat(catalog): add Freelaw Studio $RELEASE_TAG"
           fi
-          node --input-type=module -e "import fs from 'node:fs'; const h=JSON.parse(fs.readFileSync('dist/submission-handoff-${RELEASE_TAG#v}.json')); fs.writeFileSync('/tmp/grok-entry.json', JSON.stringify(h.grokCatalogEntry, null, 2) + '\\n')"
-          python3 scripts/update-grok-catalog.py \
-            --catalog /tmp/grok-marketplace/.grok-plugin/marketplace.json \
-            --entry /tmp/grok-entry.json
-          python3 /tmp/grok-marketplace/scripts/generate-plugin-index.py
-          python3 /tmp/grok-marketplace/scripts/validate-catalog.py
-          git -C /tmp/grok-marketplace add .grok-plugin/marketplace.json .grok-plugin/plugin-index.json
-          if ! git -C /tmp/grok-marketplace diff --cached --quiet; then
-            git -C /tmp/grok-marketplace commit -m "feat(catalog): add Freelaw Studio $RELEASE_TAG"
+          remote_branch="$(git -C "$marketplace_dir" ls-remote --heads origin "refs/heads/$branch" | awk 'NR == 1 { print $1 }')"
+          if [ -n "$remote_branch" ] && ! [[ "$remote_branch" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "existing Grok branch did not resolve to one commit" >&2
+            exit 1
           fi
-          git -C /tmp/grok-marketplace push origin "$branch"
+          git -C "$marketplace_dir" push \
+            "--force-with-lease=refs/heads/$branch:$remote_branch" origin \
+            "HEAD:refs/heads/$branch"
           existing="$(gh pr list --repo xai-org/plugin-marketplace --head "$fork_owner:$branch" --state open --json url --jq '.[0].url')"
           if [ -n "$existing" ]; then
             echo "$existing" >> "$GITHUB_STEP_SUMMARY"
           else
             gh pr create --repo xai-org/plugin-marketplace --base main --head "$fork_owner:$branch" \
               --title "Add Freelaw Studio $RELEASE_TAG" \
-              --body-file "dist/submission-handoff-${RELEASE_TAG#v}.md"
+              --body-file "$ARTIFACT_DIR/submission.md"
           fi

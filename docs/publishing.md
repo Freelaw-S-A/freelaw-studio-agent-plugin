@@ -62,20 +62,30 @@ data is written by the workflow.
 
 ## Provider submission
 
-Provider work runs only through `workflow_dispatch` after release verification
-and uses the protected `directory-submission` environment. Selecting a provider
-records a handoff; it does not claim submission or approval.
+Provider work runs only through `workflow_dispatch` after release verification.
+Selecting a provider records a handoff; it does not claim submission or approval.
+Any credentialed publication runs on a fresh runner in the protected
+`directory-submission` environment.
 
 OpenAI and Anthropic require their official portals, so the workflow stops at an
 artifact suitable for an authorized publisher. No portal credential is stored or
 printed.
 
-For xAI, an operator can additionally set `execute_grok_pr` and supply a dedicated
-`GROK_MARKETPLACE_TOKEN` environment secret. The job clones the configured fork,
-adds the release commit as a full SHA-pinned catalog entry, runs the official
-catalog generator and validator, pushes a release-specific branch, and opens or
-reuses the upstream PR. This creates a review request; it does not mean xAI has
-merged or published the plugin.
+For xAI, an operator can additionally set `execute_grok_pr`, provide a reviewed
+full `grok_marketplace_commit` SHA, and supply a dedicated
+`GROK_MARKETPLACE_TOKEN` environment secret. A credential-free job checks out
+only that exact official marketplace commit, adds the release's SHA-pinned
+catalog entry, and runs the marketplace generator and validator with an empty
+environment in an isolated network and PID namespace. It uploads only the two
+generated JSON files, their checksums, and the public PR body.
+
+A fresh runner behind the protected `directory-submission` environment receives
+the token, verifies that fixed artifact, reconstructs the branch from the same
+reviewed marketplace commit, and pushes it with a force-with-lease. It never
+executes marketplace-controlled programs or checks out an existing fork branch;
+an existing release-specific branch is replaced and its open upstream PR is
+reused. This creates a review request; it does not mean xAI has merged or
+published the plugin.
 
 Meta/Muse Spark remains a handoff with `unverified` status because a compatible
 official directory or submission API was not verified. Operators must establish
